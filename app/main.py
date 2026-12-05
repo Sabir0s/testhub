@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 import bcrypt
 import jwt
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from sqlalchemy import create_engine, text
 
@@ -14,6 +15,7 @@ engine = create_engine(os.getenv("DATABASE_URL"), pool_pre_ping=True)
 JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret")
 
 app = FastAPI(title="TestHub")
+bearer = HTTPBearer()
 
 
 class LoginData(BaseModel):
@@ -50,3 +52,40 @@ def login(data: LoginData):
     )
     return {"token": token, "role": user.role,
             "name": f"{user.first_name} {user.last_name}"}
+
+
+def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer)):
+    try:
+        payload = jwt.decode(creds.credentials, JWT_SECRET, algorithms=["HS256"])
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Недействительный токен")
+    return {"id": int(payload["sub"]), "role": payload["role"]}
+
+
+def teacher_only(user=Depends(current_user)):
+    if user["role"] != "teacher":
+        raise HTTPException(status_code=403, detail="Только для учителя")
+    return user
+
+
+@app.get("/api/tests")
+def list_tests(status: str | None = None, search: str | None = None,
+               user=Depends(teacher_only)):
+    sql = """
+        SELECT t.id, t.title, t.subject, t.grade, t.status,
+               (SELECT COUNT(*) FROM questions q WHERE q.test_id = t.id) AS questions_count
+        FROM tests t
+        WHERE t.teacher_id = :tid
+    """
+    params = {"tid": user["id"]}
+    if status:
+        sql += " AND t.status = :status"
+        params["status"] = status
+    if search:
+        sql += " AND t.title LIKE :search"
+        params["search"] = f"%{search}%"
+    sql += " ORDER BY t.updated_at DESC"
+
+    with engine.connect() as conn:
+        rows = conn.execute(text(sql), params).mappings().all()
+    return [dict(r) for r in rows]
