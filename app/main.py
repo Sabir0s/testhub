@@ -22,7 +22,7 @@ bearer = HTTPBearer()
 class LoginData(BaseModel):
     login: str
     password: str
-    role: str  # "teacher" или "student"
+    role: str
 
 
 class OptionIn(BaseModel):
@@ -44,7 +44,7 @@ class TestIn(BaseModel):
     description: str | None = None
     time_limit_min: int = 20
     max_attempts: int = 1
-    status: str = "draft"  # draft или active
+    status: str = "draft"
     questions: list[QuestionIn] = []
 
 
@@ -52,10 +52,8 @@ class TestIn(BaseModel):
 @app.get("/api/health")
 def health():
     with engine.connect() as conn:
-        teacher = conn.execute(
-            text("SELECT first_name, last_name FROM users WHERE role = 'teacher' LIMIT 1")
-        ).first()
-    return {"status": "ok", "teacher": f"{teacher[0]} {teacher[1]}"}
+        conn.execute(text("SELECT 1"))
+    return {"status": "ok"}
 
 
 @app.post("/api/auth/login")
@@ -215,3 +213,8 @@ def update_test(test_id: int, data: TestIn, user=Depends(teacher_only)):
         conn.execute(text("DELETE FROM questions WHERE test_id = :id"), {"id": test_id})
         save_questions(conn, test_id, data.questions)
     return {"id": test_id, "questions_count": len(data.questions)}
+
+
+# ---------- Запуск теста (код лежит в sessions.py) ----------
+from app.sessions import router as sessions_router
+app.include_router(sessions_router)
