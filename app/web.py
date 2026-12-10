@@ -1,6 +1,9 @@
 from fastapi.responses import HTMLResponse
 
 from app.main import app
+from app.extra import router as extra_router
+
+app.include_router(extra_router)
 
 PAGE = r"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
@@ -241,6 +244,139 @@ function showResult(r){
   <b class="ac">${pct>=80?'Хороший результат':'Есть что повторить'} — ${pct}%</b><div class="bar"><i style="width:${pct}%"></i></div>
   <p class="mut">Попробуйте разобрать ошибки, чтобы в следующий раз справиться ещё лучше.</p><button class="btn" style="width:100%" onclick="sHome()">К моим заданиям</button></div>
   <div><div class="between"><h2 style="margin-top:0">Разбор ответов</h2><b class="err">Ошибки · ${bad}</b></div>${r.review.map(rev).join('')}</div></div>`)}
+
+/* ===== v2: регистрация, кабинет, диаграммы, материалы ===== */
+let AV=null,ME=null;
+const avatar=(src,n,sz)=>src?`<img src="${src}" style="width:${sz}px;height:${sz}px;border-radius:50%;object-fit:cover">`:`<span style="width:${sz}px;height:${sz}px;border-radius:50%;background:var(--ab);color:var(--a);display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:${sz/2.2}px">${esc((n||'?')[0])}</span>`;
+const _login=login;
+login=function(role){_login(role);const p=document.querySelector('.box p.ac');if(p)p.innerHTML=`<a href="#" onclick="reg('${role}');return false"><b>Нет аккаунта? Зарегистрироваться</b></a>`};
+function reg(role){
+  clear();document.body.className=role;const t=role=='teacher';
+  $('#app').innerHTML=`<div class="auth"><div class="hero"><div class="logo">${LOGO}TestHub</div><div><h1>${t?'Создайте<br>свой кабинет.':'Присоединяйтесь<br>к классу.'}</h1><p>${t?'Регистрация занимает минуту. После неё вы получите код класса для учеников.':'Попросите у учителя код класса и создайте свой аккаунт.'}</p></div><small>TestHub · Пространство для знаний</small></div>
+  <div class="box"><div class="tabs"><div class="${t?'on':''}" onclick="reg('teacher')">Я учитель</div><div class="${t?'':'on'}" onclick="reg('student')">Я ученик</div></div>
+  <h1>Регистрация</h1>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px"><div><label>Имя</label><input class="in" id="fn"></div><div><label>Фамилия</label><input class="in" id="ln"></div></div>
+  <label>${t?'Электронная почта':'Логин или электронная почта'}</label><input class="in" id="lg">
+  <label>Пароль (минимум 6 символов)</label><input class="in" id="pw" type="password">
+  ${t?`<label>Школа</label><input class="in" id="sc" placeholder="Школа № 128"><label>Класс</label><input class="in" id="cn" placeholder="8 «А»">`:`<label>Код класса от учителя</label><input class="in" id="ic" placeholder="Например, A1B2C3">`}
+  <p class="err" id="er"></p><button class="btn" style="width:100%" onclick="doReg('${role}')">Создать аккаунт</button>
+  <p class="ac"><a href="#" onclick="login('${role}');return false"><b>Уже есть аккаунт? Войти</b></a></p></div></div>`}
+async function doReg(role){
+  try{const t=role=='teacher';
+    const r=await api('/api/auth/register','POST',{role,login:$('#lg').value.trim(),password:$('#pw').value,first_name:$('#fn').value.trim(),last_name:$('#ln').value.trim(),school:t?$('#sc').value.trim():null,class_name:t?$('#cn').value.trim():null,invite_code:t?null:$('#ic').value.trim()});
+    S.token=r.token;S.role=r.role;S.name=r.name;save();start()}
+  catch(e){$('#er').textContent=e.message}}
+
+const _shell=shell;
+shell=function(items,active,html){
+  const t=S.role=='teacher';
+  items=items.concat([['m','Материалы',t?'tMaterials()':'sMaterials()'],['p','Личный кабинет','profile()'],['x','Выйти','logout()']]);
+  _shell(items,active,html);
+  const me=document.querySelector('.me');
+  if(me)me.innerHTML=`<div style="display:flex;gap:10px;align-items:center;cursor:pointer" onclick="profile()">${avatar(AV,S.name,36)}<div><b>${esc(S.name)}</b><br><small>${t?'Учитель':'Ученик'}</small></div></div>`};
+const _start=start;
+start=async function(){
+  try{ME=await api('/api/me');AV=ME.avatar||null;S.name=ME.first_name+' '+ME.last_name}catch(e){}
+  _start()};
+const _tDraw=tDraw;
+tDraw=function(){
+  _tDraw();const el=$('#cid');
+  if(el&&ME&&ME.classes){const s=document.createElement('select');s.id='cid';s.className='in';
+    s.innerHTML=ME.classes.map(c=>`<option value="${c.id}">${esc(c.name)} · код ${esc(c.invite_code||'—')}</option>`).join('');
+    el.replaceWith(s);s.previousElementSibling.textContent='Класс'}};
+const _sHome=sHome;
+sHome=async function(){
+  try{const rs=await api('/api/student/results');S.done=rs.map(r=>({id:r.attempt_id,title:r.title}));save()}catch(e){}
+  _sHome()};
+
+/* ---------- диаграммы ---------- */
+function barChart(items,unit){
+  if(!items.length)return '<p class="mut">Пока нет данных</p>';
+  const w=Math.max(300,items.length*90),h=190;
+  return `<div style="overflow-x:auto"><svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" style="max-width:100%;height:auto">${items.map((it,i)=>{const bh=Math.round(it.v/100*130),x=i*90+25;
+    return `<rect x="${x}" y="${150-bh}" width="40" height="${bh}" rx="8" style="fill:var(--a)"/><text x="${x+20}" y="${144-bh}" text-anchor="middle" font-size="13" font-weight="800" fill="#14213D">${it.v}${unit}</text><text x="${x+20}" y="172" text-anchor="middle" font-size="11" fill="#6B7388">${esc(it.l.length>12?it.l.slice(0,11)+'…':it.l)}</text>`}).join('')}</svg></div>`}
+function lineChart(vals){
+  if(vals.length<2)return '<p class="mut">Нужно минимум два пройденных теста, чтобы построить динамику</p>';
+  const w=Math.max(320,vals.length*70),h=170,st=(w-60)/(vals.length-1),pts=vals.map((v,i)=>[30+i*st,140-v/100*120]);
+  return `<div style="overflow-x:auto"><svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" style="max-width:100%;height:auto"><line x1="30" y1="140" x2="${w-30}" y2="140" stroke="#E6E8F2"/><polyline fill="none" style="stroke:var(--a)" stroke-width="3" points="${pts.map(p=>p.join(',')).join(' ')}"/>${pts.map((p,i)=>`<circle cx="${p[0]}" cy="${p[1]}" r="5" style="fill:var(--a)"/><text x="${p[0]}" y="${p[1]-10}" text-anchor="middle" font-size="12" font-weight="800" fill="#14213D">${vals[i]}%</text>`).join('')}</svg></div>`}
+const pctOf=r=>r.max_score?Math.round(r.score/r.max_score*100):0;
+const avgOf=a=>a.length?Math.round(a.reduce((x,y)=>x+y,0)/a.length):0;
+const fdate=d=>new Date(d).toLocaleDateString('ru');
+
+async function tResults(){
+  clear();const rs=await api('/api/teacher/results'),byT={},byS={};
+  rs.forEach(r=>{(byT[r.title]=byT[r.title]||[]).push(pctOf(r));const n=r.last_name+' '+r.first_name[0]+'.';(byS[n]=byS[n]||[]).push(pctOf(r))});
+  const tests=Object.entries(byT).map(e=>({l:e[0],v:avgOf(e[1])})),stu=Object.entries(byS).map(e=>({l:e[0],v:avgOf(e[1])}));
+  shell(TN,'r',`<h1>Результаты</h1><p class="mut">Успеваемость учеников</p>
+  <div class="stats">${stat(rs.length,'Пройдено тестов')}${stat(rs.length?avgOf(rs.map(pctOf))+'%':'—','Средний результат')}${stat(stu.length,'Учеников прошли')}</div>
+  <div class="card"><b>Средний результат по тестам</b>${barChart(tests,'%')}</div>
+  <div class="card"><b>Успеваемость по ученикам</b>${barChart(stu,'%')}</div>
+  <div class="card"><b>Кто прошёл тест и на какой балл</b><br><br><div class="list">${rs.map(r=>`<div class="row" style="cursor:default"><div><b>${esc(r.last_name)} ${esc(r.first_name)}</b><small>${esc(r.title)} · ${fdate(r.finished_at)}</small></div><span><b>${r.score} / ${r.max_score}</b> · оценка <b>${r.grade}</b></span></div>`).join('')||'<p class="mut" style="padding:16px">Пока никто не прошёл тест</p>'}</div></div>
+  <h2>Запущенные сессии</h2><div class="list">${S.sessions.map(s=>`<div class="row" onclick="tSession(${s.id})"><div><b>${esc(s.title)}</b><small>Код ${s.code}</small></div><span class="ac"><b>Открыть →</b></span></div>`).join('')||'<p class="mut" style="padding:16px">Пока нет запусков</p>'}</div>`)}
+async function sResults(){
+  clear();const rs=await api('/api/student/results');
+  shell(SN,'r',`<h1>Мои результаты</h1><p class="mut">Пройденные тесты и оценки</p>
+  <div class="stats">${stat(rs.length,'Пройдено тестов')}${stat(rs.length?avgOf(rs.map(pctOf))+'%':'—','Средний результат')}${stat(rs.length?(rs.reduce((a,r)=>a+r.grade,0)/rs.length).toFixed(1).replace('.',','):'—','Средняя оценка')}</div>
+  <div class="card"><b>Динамика результатов</b>${lineChart(rs.slice().reverse().map(pctOf))}</div>
+  <div class="card"><b>Результат по тестам</b>${barChart(rs.slice(0,8).map(r=>({l:r.title,v:pctOf(r)})),'%')}</div>
+  <h2>Пройденные тесты</h2><div class="list">${rs.map(r=>`<div class="row" onclick="sOpen(${r.attempt_id})"><div><b>${esc(r.title)}</b><small>${fdate(r.finished_at)} · ${r.score} из ${r.max_score}</small></div><span class="badge on">Оценка ${r.grade}</span></div>`).join('')||'<p class="mut" style="padding:16px">Пока нет пройденных тестов</p>'}</div>`)}
+
+/* ---------- личный кабинет ---------- */
+async function profile(){
+  clear();const m=await api('/api/me');ME=m;AV=m.avatar||null;const t=m.role=='teacher';
+  shell(t?TN:SN,'p',`<h1>Личный кабинет</h1><p class="mut">Ваши данные и безопасность</p><br>
+  <div class="g3"><div class="card tint" style="text-align:center"><div id="pv">${avatar(AV,m.first_name,120)}</div><br>
+  <label class="btn w" style="display:inline-block;cursor:pointer;margin:0">Загрузить фото<input type="file" accept="image/*" hidden onchange="pickPhoto(this)"></label><br><br>
+  <a href="#" class="err" onclick="AV=null;$('#pv').innerHTML=avatar(null,'${esc(m.first_name)}',120);return false">Удалить фото</a></div>
+  <div><div class="card"><label style="margin-top:0">Имя</label><input class="in" id="pf" value="${esc(m.first_name)}"><label>Фамилия</label><input class="in" id="pl" value="${esc(m.last_name)}">
+  <label>Почта / логин</label><input class="in" value="${esc(m.email)}" disabled>
+  ${t?`<label>Ваши классы и коды для регистрации учеников</label>${m.classes.map(c=>`<div class="row" style="cursor:default;border:1px solid #E6E8F2;border-radius:10px;margin-bottom:6px"><span>${esc(c.name)} · ${esc(c.school||'')}</span><b class="ac">${esc(c.invite_code||'—')}</b></div>`).join('')}<div class="btns" style="margin-top:8px"><input class="in" id="ncl" placeholder="Новый класс, например 9 «Б»"><button class="btn w" onclick="addClass()">Добавить</button></div>`:`<label>Класс</label><input class="in" disabled value="${esc((m.class_name||'')+' · '+(m.school||''))}">`}</div>
+  <div class="card"><b>Сменить пароль</b><label>Текущий пароль</label><input class="in" id="op" type="password"><label>Новый пароль</label><input class="in" id="np" type="password"></div>
+  <button class="btn" onclick="saveProfile()">Сохранить</button></div></div>`)}
+function pickPhoto(inp){
+  const f=inp.files[0];if(!f)return;const im=new Image();
+  im.onload=()=>{const c=document.createElement('canvas');c.width=c.height=256;const x=c.getContext('2d'),s=Math.min(im.width,im.height);
+    x.drawImage(im,(im.width-s)/2,(im.height-s)/2,s,s,0,0,256,256);AV=c.toDataURL('image/jpeg',0.8);$('#pv').innerHTML=avatar(AV,'?',120)};
+  im.src=URL.createObjectURL(f)}
+async function saveProfile(){
+  const b={first_name:$('#pf').value.trim(),last_name:$('#pl').value.trim(),avatar:AV||''},np=$('#np').value;
+  if(np){b.old_password=$('#op').value;b.new_password=np}
+  await api('/api/me','PUT',b);S.name=b.first_name+' '+b.last_name;save();alert('Сохранено');profile()}
+async function addClass(){
+  const n=$('#ncl').value.trim();if(!n)return;
+  await api('/api/classes','POST',{name:n,school:ME.classes[0]?ME.classes[0].school:null});profile()}
+
+/* ---------- материалы ---------- */
+const matRows=(ms,own)=>ms.map(m=>`<div class="row" style="cursor:default"><div><b>${esc(m.title)}</b><small>${{link:'Ссылка',text:'Текст',file:'Файл'}[m.kind]}${m.test_title?' · '+esc(m.test_title):''} · ${fdate(m.created_at)}</small></div><span><a href="#" class="ac" onclick="openMat(${m.id});return false"><b>Открыть</b></a>${own?` · <a href="#" class="err" onclick="delMat(${m.id});return false">Удалить</a>`:''}</span></div>`).join('')||'<p class="mut" style="padding:16px">Материалов пока нет</p>';
+async function tMaterials(){
+  clear();const r=await Promise.all([api('/api/materials'),api('/api/tests')]),ms=r[0],ts=r[1];
+  shell(TN,'m',`<h1>Материалы для подготовки</h1><p class="mut">Ссылки, текст и файлы. Ученики ваших классов увидят их сразу.</p><br>
+  <div class="card"><label style="margin-top:0">Название</label><input class="in" id="mt">
+  <label>К какому тесту (необязательно)</label><select class="in" id="mtest"><option value="">Без привязки</option>${ts.map(t=>`<option value="${t.id}">${esc(t.title)}</option>`).join('')}</select>
+  <label>Тип</label><select class="in" id="mk" onchange="mkType()"><option value="link">Ссылка</option><option value="text">Текст</option><option value="file">Файл (до 2 МБ)</option></select>
+  <div id="mc"><label>Ссылка</label><input class="in" id="mv" placeholder="https://"></div><br><button class="btn" onclick="addMat()">Прикрепить</button></div>
+  <div class="list">${matRows(ms,true)}</div>`)}
+function mkType(){
+  const k=$('#mk').value;
+  $('#mc').innerHTML=k=='link'?'<label>Ссылка</label><input class="in" id="mv" placeholder="https://">':k=='text'?'<label>Текст</label><textarea class="in" id="mv" rows="6"></textarea>':'<label>Файл</label><input class="in" id="mv" type="file">'}
+async function addMat(){
+  const k=$('#mk').value,b={title:$('#mt').value.trim(),kind:k,test_id:$('#mtest').value?+$('#mtest').value:null};
+  if(!b.title)throw new Error('Введите название');
+  if(k=='file'){const f=$('#mv').files[0];if(!f)throw new Error('Выберите файл');if(f.size>2e6)throw new Error('Файл больше 2 МБ');
+    b.filename=f.name;b.content=await new Promise(r=>{const x=new FileReader();x.onload=()=>r(x.result);x.readAsDataURL(f)})}
+  else b.content=$('#mv').value.trim();
+  if(!b.content)throw new Error('Добавьте содержимое');
+  await api('/api/materials','POST',b);tMaterials()}
+async function delMat(id){if(!confirm('Удалить материал?'))return;await api('/api/materials/'+id,'DELETE');tMaterials()}
+async function openMat(id){
+  const m=await api('/api/materials/'+id);
+  if(m.kind=='link'){window.open(m.content,'_blank')}
+  else if(m.kind=='file'){const a=document.createElement('a');a.href=m.content;a.download=m.filename||'file';a.click()}
+  else document.body.insertAdjacentHTML('beforeend','<div onclick="this.remove()" style="position:fixed;inset:0;background:#0008;display:flex;align-items:center;justify-content:center;padding:20px"><div class="card" style="max-width:640px;max-height:80vh;overflow:auto;white-space:pre-wrap;margin:0" onclick="event.stopPropagation()"><h2 style="margin-top:0">'+esc(m.title)+'</h2>'+esc(m.content)+'</div></div>')}
+async function sMaterials(){
+  clear();const ms=await api('/api/materials');
+  shell(SN,'m',`<h1>Материалы для подготовки</h1><p class="mut">Что прикрепил учитель</p><br><div class="list">${matRows(ms,false)}</div>`)}
+
 
 S.token?start():login('teacher');
 </script></body></html>

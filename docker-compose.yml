@@ -1,0 +1,40 @@
+﻿services:
+  db:
+    image: mysql:8.0
+    container_name: testhub-db
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: testhub
+      MYSQL_USER: testhub
+      MYSQL_PASSWORD: testhub_dev
+    ports:
+      - "3306:3306"
+    volumes:
+      - testhub_mysql_data:/var/lib/mysql
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/1-schema.sql
+      - ./db/seed.sql:/docker-entrypoint-initdb.d/2-seed.sql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpass"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    container_name: testhub-app
+    restart: always
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: mysql+pymysql://testhub:testhub_dev@db:3306/testhub
+      JWT_SECRET: super-secret-key-change-me
+    volumes:
+      - ./app:/app/app
+      - ./uploads:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  testhub_mysql_data:
