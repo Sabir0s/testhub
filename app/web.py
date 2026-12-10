@@ -2,8 +2,10 @@ from fastapi.responses import HTMLResponse
 
 from app.main import app
 from app.extra import router as extra_router
+from app.extra2 import router as extra2_router
 
 app.include_router(extra_router)
+app.include_router(extra2_router)
 
 PAGE = r"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
@@ -376,6 +378,121 @@ async function openMat(id){
 async function sMaterials(){
   clear();const ms=await api('/api/materials');
   shell(SN,'m',`<h1>Материалы для подготовки</h1><p class="mut">Что прикрепил учитель</p><br><div class="list">${matRows(ms,false)}</div>`)}
+
+
+/* ===== v3: журнал, корзина, срок сдачи, перенос текста ===== */
+document.head.insertAdjacentHTML('beforeend','<style>body{overflow-wrap:anywhere}.ta{resize:none;overflow:hidden;font:inherit;line-height:1.4;min-height:44px;display:block}.opt .ta{min-height:0}.jt{border-collapse:collapse;width:100%;background:#fff;font-size:13px}.jt th,.jt td{border:1px solid #E6E8F2;padding:8px 10px;text-align:center;vertical-align:middle}.jt th{background:#F6F7FB;min-width:110px}.jt td:first-child,.jt th:first-child{text-align:left;min-width:170px;position:sticky;left:0;background:#fff}.jt select{padding:6px;border:1px solid #D0D4E4;border-radius:8px;font:inherit;font-weight:800;background:#fff}.trash{margin-left:10px;font-size:18px;text-decoration:none}</style>');
+const dleft=s=>{const d=new Date(Date.now()+s*1000);return d.toLocaleString('ru',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'})};
+async function syncSessions(){try{S.sessions=(await api('/api/teacher/sessions')).map(x=>({id:x.id,test_id:x.test_id,title:x.title,code:x.code,class_name:x.class_name,left:x.seconds_left,finished:x.finished}));save()}catch(e){}}
+function grow(el){el.style.height='auto';el.style.height=el.scrollHeight+'px'}
+function toTA(){document.querySelectorAll('.main input.in[oninput]').forEach(el=>{if(el.type=='number')return;
+  const t=document.createElement('textarea');t.className=el.className+' ta';t.value=el.value;t.placeholder=el.placeholder;t.rows=1;
+  t.setAttribute('oninput',el.getAttribute('oninput')+';grow(this)');el.replaceWith(t);grow(t)})}
+function addTrash(){document.querySelectorAll('.list .row[onclick^="tEdit("]').forEach(r=>{
+  const id=r.getAttribute('onclick').match(/\d+/)[0],b=r.querySelector('.badge'),w=document.createElement('span');
+  w.style.cssText='display:flex;gap:6px;align-items:center';if(b){b.replaceWith(w);w.append(b)}else r.append(w);
+  w.insertAdjacentHTML('beforeend',`<a href="#" class="trash" title="Удалить тест" onclick="event.stopPropagation();delTest(${id});return false">🗑</a>`)})}
+
+/* ---------- оболочка: пункт «Журнал» ---------- */
+const _shell3=shell;
+shell=function(items,active,html){
+  if(S.role=='teacher'&&items.length&&items[0][0]=='o'&&!items.some(i=>i[0]=='j'))items=items.concat([['j','Журнал','tJournal()']]);
+  if(S.role=='student'&&items.length&&items[0][0]=='h'&&!items.some(i=>i[0]=='j'))items=items.concat([['j','Журнал','sJournal()']]);
+  _shell3(items,active,html)};
+
+/* ---------- обёртки: корзина, календарь, перенос текста ---------- */
+const _tTests=tTests;tTests=async function(){await _tTests();addTrash()};
+const _tOv=tOverview;tOverview=async function(){await syncSessions();await _tOv();addTrash()};
+const _tDraw3=tDraw;
+tDraw=function(){
+  _tDraw3();toTA();
+  const d=$('#dur');
+  if(d){const i=document.createElement('input');i.type='datetime-local';i.id='dl';i.className='in';
+    const x=new Date(Date.now()+864e5);x.setMinutes(x.getMinutes()-x.getTimezoneOffset());i.value=x.toISOString().slice(0,16);
+    d.replaceWith(i);i.previousElementSibling.textContent='Срок сдачи (выберите в календаре)'}
+  if(T.id)document.querySelector('.top').insertAdjacentHTML('beforeend',`<button class="btn w" onclick="delTest(${T.id})">🗑 Удалить тест</button>`)};
+async function tAssign(){
+  const cid=+$('#cid').value,dl=new Date($('#dl').value);
+  if(!cid)throw new Error('Сначала добавьте класс в личном кабинете');
+  if(isNaN(dl))throw new Error('Выберите срок сдачи в календаре');
+  const mins=Math.floor((dl-Date.now())/60000);if(mins<1)throw new Error('Этот срок уже прошёл');
+  await tSave(true);
+  const r=await api('/api/sessions/schedule','POST',{test_id:T.id,class_id:cid,minutes:mins});
+  S.sessions.unshift({id:r.id,test_id:T.id,title:T.title,code:r.join_code});save();tSession(r.id)}
+const _sDraw3=sDraw;
+sDraw=function(d,meta){_sDraw3(d,meta);
+  const top=document.querySelector('.top');
+  if(top&&!document.getElementById('dsb'))top.insertAdjacentHTML('beforeend',`<button class="btn w" id="dsb" onclick="delSession(${d.id})">🗑 Удалить сессию</button>`)};
+const _profile3=profile;
+profile=async function(){await _profile3();
+  document.querySelectorAll('.main .row[style*="cursor:default"]').forEach((r,i)=>{const c=ME.classes&&ME.classes[i];
+    if(c)r.insertAdjacentHTML('beforeend',`<a href="#" class="trash err" title="Удалить класс" onclick="delClass(${c.id});return false">🗑</a>`)})};
+
+/* ---------- удаление ---------- */
+async function delTest(id){if(!confirm('Удалить тест вместе с вопросами, запусками и результатами учеников? Это нельзя отменить.'))return;await api('/api/tests/'+id,'DELETE');tTests()}
+async function delSession(id){if(!confirm('Удалить сессию и все результаты учеников по ней?'))return;await api('/api/sessions/'+id,'DELETE');S.sessions=S.sessions.filter(s=>s.id!=id);save();tResults()}
+async function delClass(id){if(!confirm('Удалить класс? Ученики останутся без класса, сессии и результаты этого класса будут удалены.'))return;await api('/api/classes/'+id,'DELETE');if(JC==id)JC=null;profile()}
+async function delStudent(id){if(!confirm('Удалить ученика и все его результаты?'))return;await api('/api/students/'+id,'DELETE');tJournal(JT)}
+
+/* ---------- результаты учителя: сессии со сроком и корзиной ---------- */
+const _tResults3=tResults;
+tResults=async function(){await syncSessions();await _tResults3();
+  const l=[...document.querySelectorAll('.main h2')].find(h=>h.textContent.includes('сессии'));
+  if(l&&l.nextElementSibling)l.nextElementSibling.innerHTML=S.sessions.map(s=>`<div class="row" onclick="tSession(${s.id})"><div><b>${esc(s.title)}</b><small>${esc(s.class_name||'')} · код ${s.code} · срок ${s.left>0?'до '+dleft(s.left):'истёк'} · сдали ${s.finished||0}</small></div><span><span class="ac"><b>Открыть →</b></span><a href="#" class="trash" onclick="event.stopPropagation();delSession(${s.id});return false">🗑</a></span></div>`).join('')||'<p class="mut" style="padding:16px">Пока нет запусков</p>'};
+
+/* ---------- журнал учителя (как школьный) ---------- */
+document.head.insertAdjacentHTML('beforeend','<style>.jt2{border-collapse:collapse;background:#fff;font-size:13px;width:100%}.jt2 th,.jt2 td{border:1px solid #E6E8F2;text-align:center;padding:4px 6px;min-width:64px;vertical-align:middle}.jt2 th{background:#F6F7FB;color:#5B6478;font-size:12px}.jt2 .mh{font-weight:800;color:var(--a);font-size:13px}.jt2 .tt{font-weight:400;font-size:10px;max-width:90px}.jt2 .hl{background:var(--al)}.jt2 td.nm,.jt2 th.jh{text-align:left;min-width:210px;position:sticky;left:0;background:#fff;z-index:1}.jt2 th.jh{background:#F6F7FB}.gs{-webkit-appearance:none;appearance:none;border:0;background:transparent;font:800 17px Inter,sans-serif;text-align:center;width:40px;height:30px;cursor:pointer;color:#14213D;border-radius:8px}.gs:hover{background:var(--ab)}.nb{color:#B42318;font-weight:800;font-size:12px;display:block}.jt2 sub{display:block;color:#6B7388;font-size:10px}.rec{display:block;font-size:10px;color:#6B7388;text-decoration:none}.gbox{min-width:46px;height:46px;border-radius:12px;display:inline-flex;align-items:center;justify-content:center;font-size:22px;font-weight:800;background:var(--ab);color:var(--a)}.gbox.g5{background:#EDFCF2;color:#16704A}.gbox.g3{background:#FFF6E0;color:#9A6700}.gbox.g2{background:#FFF1F0;color:#B42318}.gbox.none{background:#EDEEF3;color:#9AA1B5}</style>');
+let JC=null,JT=null;
+const MN=['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
+const gopt=g=>['',2,3,4,5].map(v=>`<option value="${v}" ${v==g?'selected':''}>${v}</option>`).join('');
+const avgS=a=>a.length?(a.reduce((x,y)=>x+y,0)/a.length).toFixed(2).replace('.',','):'—';
+async function tJournal(tid){
+  clear();JT=arguments.length?tid:null;
+  if(!ME||!ME.classes)ME=await api('/api/me');
+  const cl=ME.classes||[];
+  if(!cl.length){shell(TN,'j','<h1>Журнал</h1><p class="mut">Сначала добавьте класс в личном кабинете.</p>');return}
+  if(!JC||!cl.find(c=>c.id==JC))JC=cl[0].id;
+  const j=await api('/api/journal?class_id='+JC);
+  if(JT!=null&&!j.tests.find(t=>t.id==JT))JT=null;
+  const clsSel=`<select class="in" style="max-width:220px" onchange="JC=+this.value;tJournal()">${cl.map(c=>`<option value="${c.id}" ${c.id==JC?'selected':''}>${esc(c.name)}</option>`).join('')}</select>`;
+  if(JT==null){
+    shell(TN,'j',`<div class="top"><div><h1>Журнал</h1><p class="mut">Выберите тест, чтобы открыть журнал оценок</p></div>${clsSel}</div><br>
+    <div class="list">${j.tests.map(t=>{const gs=j.students.map(s=>s.cells[t.id].grade).filter(Boolean),done=j.students.filter(s=>s.cells[t.id].score!=null).length;
+      return `<div class="row" onclick="tJournal(${t.id})"><div><b>${esc(t.title)}</b><small>${esc(t.subject||'')} · ${t.first_date?fdate(t.first_date):''} · сдали ${done} из ${j.students.length} · оценок ${gs.length}</small></div><span class="ac"><b>${gs.length?'Средняя '+avgS(gs):'Открыть журнал →'}</b></span></div>`}).join('')||'<p class="mut" style="padding:16px">В этом классе пока нет запущенных тестов. Назначьте тест классу, и он появится здесь.</p>'}</div>`);return}
+  const sel=j.tests.find(t=>t.id==JT),cols=j.tests.filter(t=>!sel.subject||t.subject==sel.subject),grp=[];
+  cols.forEach(t=>{const d=new Date(t.first_date),m=MN[d.getMonth()]+' '+d.getFullYear(),l=grp[grp.length-1];l&&l.m==m?l.n++:grp.push({m,n:1})});
+  const cell=(s,t)=>{const c=s.cells[t.id];
+    return `<td class="${t.id==JT?'hl':''}"><select class="gs" onchange="setGrade(${s.id},${t.id},this.value)">${'<option value="">·</option>'+[2,3,4,5].map(v=>`<option value="${v}" ${v==c.grade?'selected':''}>${v}</option>`).join('')}</select>${c.absent?'<span class="nb">н</span>':''}${c.score!=null?`<sub>${c.score}/${c.max}</sub>`:''}${c.grade==null&&c.rec!=null?`<a href="#" class="rec" onclick="setGrade(${s.id},${t.id},${c.rec},1);return false">рек. ${c.rec}</a>`:''}</td>`};
+  shell(TN,'j',`<div class="top"><div><a href="#" class="ac" onclick="tJournal();return false"><b>← Все тесты</b></a><h1 style="margin-top:8px">ЖУРНАЛ <span class="ac" style="border-bottom:1px dashed">${esc(sel.subject||sel.title)}</span></h1><p class="mut">Класс ${esc(j.class.name)} · выбран тест «${esc(sel.title)}». Нажмите на клетку, чтобы поставить оценку, или на «рек.», чтобы принять рекомендуемую.</p></div>${clsSel}</div><br>
+  <div style="overflow-x:auto"><table class="jt2"><thead><tr><th class="jh" rowspan="3">КЛАССЫ И УЧЕНИКИ</th>${grp.map(g=>`<th class="mh" colspan="${g.n}">${g.m}</th>`).join('')}<th rowspan="3">Средняя</th></tr>
+  <tr>${cols.map(t=>`<th class="${t.id==JT?'hl':''}"><b>${new Date(t.first_date).getDate()}</b></th>`).join('')}</tr>
+  <tr>${cols.map(t=>`<th class="tt ${t.id==JT?'hl':''}" title="${esc(t.title)} (макс. ${t.max_score})">${esc(t.title.length>10?t.title.slice(0,9)+'…':t.title)}</th>`).join('')}</tr></thead><tbody>
+  ${j.students.map((s,i)=>`<tr><td class="nm">${i+1}. <b>${esc(s.last_name)} ${esc(s.first_name)}</b> <a href="#" class="trash err" style="font-size:12px" title="Удалить ученика" onclick="delStudent(${s.id});return false">🗑</a></td>${cols.map(t=>cell(s,t)).join('')}<td><b>${avgS(cols.map(t=>s.cells[t.id].grade).filter(Boolean))}</b></td></tr>`).join('')||`<tr><td colspan="${cols.length+2}" class="mut">В классе пока нет учеников. Код для регистрации: <b>${esc(cl.find(c=>c.id==JC).invite_code||'')}</b></td></tr>`}
+  </tbody></table></div><p class="mut" style="margin-top:12px"><b class="err">н</b> — не сдавал, когда срок вышел. Мелкие цифры под оценкой: баллы за тест.</p>`)}
+async function setGrade(sid,tid,v,reload){
+  await api('/api/journal/grade','PUT',{student_id:sid,test_id:tid,grade:v===''?null:+v});if(reload)tJournal(JT)}
+
+/* ---------- ученик: назначенные тесты и журнал ---------- */
+const _sHome3=sHome;
+sHome=async function(){await _sHome3();
+  try{const as=await api('/api/student/assigned'),h=document.querySelector('.main h2');
+    if(h&&as.length)h.insertAdjacentHTML('beforebegin',`<h2>Назначено · ${as.length}</h2>${as.map(a=>`<div class="card"><span class="badge on">Идёт</span><h2 style="margin:10px 0 4px">${esc(a.title)}</h2><p class="mut">${esc(a.subject||'')} · ${a.questions_count} вопросов · ${a.time_limit_min} минут · сдать до <b>${dleft(a.seconds_left)}</b></p><br><button class="btn" style="width:100%" onclick="$('#code').value='${a.code}';sJoin()">Открыть тест</button></div>`).join('')}`)}catch(e){}};
+async function sResults(){
+  clear();const j=await api('/api/student/journal'),it=j.items,pc=r=>r.max_score?Math.round(r.score/r.max_score*100):0;
+  shell(SN,'r',`<h1>Мой журнал</h1><p class="mut">Оценки учителя и итоговые баллы</p>
+  <div class="stats">${stat(j.total_score+' из '+j.total_max,'Итоговые баллы')}${stat(j.avg_grade==null?'—':String(j.avg_grade).replace('.',','),'Средняя оценка учителя')}${stat(j.avg_rec==null?'—':String(j.avg_rec).replace('.',','),'Рекомендуемая средняя')}</div>
+  <div class="card"><b>Динамика результатов</b>${lineChart(it.slice().reverse().map(pc))}</div>
+  <div class="card"><b>Результат по тестам</b>${barChart(it.slice(0,8).map(r=>({l:r.title,v:pc(r)})),'%')}</div>
+  <h2>Журнал оценок</h2><div style="overflow-x:auto"><table class="jt"><thead><tr><th>Тест</th><th>Дата</th><th>Баллы</th><th>Рекомендуемая</th><th>Оценка учителя</th><th></th></tr></thead><tbody>
+  ${it.map(r=>`<tr><td><b>${esc(r.title)}</b></td><td>${fdate(r.finished_at)}</td><td>${r.score} / ${r.max_score}</td><td>${r.rec}</td><td><b>${r.grade||'ещё не выставлена'}</b></td><td><a href="#" class="ac" onclick="sOpen(${r.attempt_id});return false"><b>Разбор</b></a></td></tr>`).join('')||'<tr><td colspan="6" class="mut">Пока нет пройденных тестов</td></tr>'}</tbody></table></div>`)}
+
+/* ---------- журнал ученика: тест и оценка рядом ---------- */
+async function sJournal(){
+  clear();const j=await api('/api/student/journal'),it=j.items;
+  shell(SN,'j',`<h1>Журнал</h1><p class="mut">Тест и оценка, которую поставил учитель</p>
+  <div class="stats">${stat(j.avg_grade==null?'—':String(j.avg_grade).replace('.',','),'Средняя оценка')}${stat(j.total_score+' из '+j.total_max,'Итоговые баллы')}${stat(it.length,'Пройдено тестов')}</div>
+  <div class="list">${it.map(r=>`<div class="row" onclick="sOpen(${r.attempt_id})"><div><b>${esc(r.title)}</b><small>${fdate(r.finished_at)} · ${r.score} из ${r.max_score} баллов${r.grade?'':' · рекомендуемая оценка '+r.rec}</small></div><span class="gbox g${r.grade||''} ${r.grade?'':'none'}">${r.grade||'—'}</span></div>`).join('')||'<p class="mut" style="padding:16px">Пока нет пройденных тестов</p>'}</div>
+  <p class="mut" style="margin-top:12px">Если вместо оценки стоит «—», учитель её ещё не выставил.</p>`)}
 
 
 S.token?start():login('teacher');
