@@ -1,4 +1,5 @@
 import secrets
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -19,7 +20,13 @@ def student_only(user=Depends(current_user)):
 class SessionIn(BaseModel):
     test_id: int
     class_id: int
-    duration_min: int = Field(60, ge=1, le=1440)
+    duration_min: int = Field(60, ge=1, le=525600)
+    due_at: datetime | None = None   # срок сдачи из календаря
+
+
+def to_server_time(value: datetime) -> datetime:
+    """Время из браузера (с часовым поясом) -> местное время сервера, как у NOW() в MySQL."""
+    return value.astimezone().replace(tzinfo=None) if value.tzinfo else value
 
 
 @router.post("/api/sessions", status_code=201)
@@ -27,9 +34,11 @@ def start_session(data: SessionIn, user=Depends(teacher_only)):
     params = {"test": data.test_id, "cls": data.class_id, "tid": user["id"]}
     with engine.begin() as conn:
         test = conn.execute(text(
-            "SELECT id FROM tests WHERE id = :test AND teacher_id = :tid"), params).first()
+            "SELECT id FROM tests WHERE id = :test AND teacher_id = :tid "
+            "AND deleted_at IS NULL"), params).first()
         cls = conn.execute(text(
-            "SELECT id FROM classes WHERE id = :cls AND teacher_id = :tid"), params).first()
+            "SELECT id FROM classes WHERE id = :cls AND teacher_id = :tid "
+            "AND deleted_at IS NULL"), params).first()
         if test is None or cls is None:
             raise HTTPException(status_code=404, detail="Тест или класс не найден")
 
@@ -45,11 +54,16 @@ def start_session(data: SessionIn, user=Depends(teacher_only)):
             if busy is None:
                 break
 
+        ends = to_server_time(data.due_at) if data.due_at else None
+        if ends is None:
+            ends = conn.execute(text("SELECT NOW()")).scalar() + timedelta(minutes=data.duration_min)
+        elif ends <= conn.execute(text("SELECT NOW()")).scalar():
+            raise HTTPException(status_code=400, detail="Срок сдачи уже прошёл, выберите дату позже")
+
         res = conn.execute(text(
             "INSERT INTO sessions (test_id, class_id, join_code, starts_at, ends_at, status) "
-            "VALUES (:test, :cls, :code, NOW(), "
-            "DATE_ADD(NOW(), INTERVAL :minutes MINUTE), 'running')"),
-            {**params, "code": code, "minutes": data.duration_min})
+            "VALUES (:test, :cls, :code, NOW(), :ends, 'running')"),
+            {**params, "code": code, "ends": ends})
         conn.execute(text("UPDATE tests SET status = 'active' WHERE id = :test"), params)
 
     return {"id": res.lastrowid, "join_code": code}
@@ -61,7 +75,8 @@ def session_progress(session_id: int, user=Depends(teacher_only)):
         session = conn.execute(text(
             "SELECT s.id, s.join_code, s.status, s.class_id, t.title "
             "FROM sessions s JOIN tests t ON t.id = s.test_id "
-            "WHERE s.id = :id AND t.teacher_id = :tid"),
+            "WHERE s.id = :id AND t.teacher_id = :tid "
+            "AND s.deleted_at IS NULL AND t.deleted_at IS NULL"),
             {"id": session_id, "tid": user["id"]}).mappings().first()
         if session is None:
             raise HTTPException(status_code=404, detail="Сеанс не найден")
@@ -70,7 +85,7 @@ def session_progress(session_id: int, user=Depends(teacher_only)):
             "SELECT u.first_name, u.last_name, a.started_at, a.finished_at, a.score "
             "FROM users u LEFT JOIN attempts a "
             "ON a.student_id = u.id AND a.session_id = :id "
-            "WHERE u.class_id = :cls AND u.role = 'student' "
+            "WHERE u.class_id = :cls AND u.role = 'student' AND u.deleted_at IS NULL "
             "ORDER BY u.last_name"),
             {"id": session_id, "cls": session["class_id"]}).mappings().all()
 
@@ -95,7 +110,8 @@ def load_attempt(conn, attempt_id: int, student_id: int):
         "      TIMESTAMPDIFF(SECOND, NOW(), s.ends_at)) AS seconds_left "
         "FROM attempts a JOIN sessions s ON s.id = a.session_id "
         "JOIN tests t ON t.id = s.test_id "
-        "WHERE a.id = :a AND a.student_id = :st"),
+        "WHERE a.id = :a AND a.student_id = :st "
+        "AND s.deleted_at IS NULL AND t.deleted_at IS NULL"),
         {"a": attempt_id, "st": student_id}).mappings().first()
     if attempt is None:
         raise HTTPException(status_code=404, detail="Попытка не найдена")
@@ -138,7 +154,9 @@ def join_test(data: JoinIn, user=Depends(student_only)):
         s = conn.execute(text(
             "SELECT s.id, s.test_id, s.class_id, s.status, (s.ends_at < NOW()) AS expired, "
             "t.title, t.time_limit_min FROM sessions s JOIN tests t ON t.id = s.test_id "
-            "WHERE s.join_code = :code"), {"code": data.code.strip()}).mappings().first()
+            "JOIN classes c ON c.id = s.class_id "
+            "WHERE s.join_code = :code AND s.deleted_at IS NULL AND t.deleted_at IS NULL "
+            "AND c.deleted_at IS NULL"), {"code": data.code.replace(" ", "")}).mappings().first()
         if s is None or s["status"] != "running":
             raise HTTPException(status_code=404, detail="Неверный код или тест не запущен")
         if s["expired"]:

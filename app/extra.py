@@ -34,14 +34,16 @@ def new_code(conn) -> str:
             return code
 
 
-def grade(score: int, max_score: int) -> int:
-    if max_score <= 0:
-        return 2
-    p = score / max_score * 100
-    return 5 if p >= 85 else 4 if p >= 65 else 3 if p >= 50 else 2
+def create_class(conn, name: str, school: str | None, teacher_id: int):
+    if len(name) > 20:
+        raise HTTPException(status_code=400, detail="Название класса: до 20 символов")
+    code = new_code(conn)
+    res = conn.execute(text(
+        "INSERT INTO classes (name, school, teacher_id, invite_code) VALUES (:n, :s, :t, :c)"),
+        {"n": name, "s": (school or "").strip() or None, "t": teacher_id, "c": code})
+    return res.lastrowid, code
 
 
-# ======================= Регистрация =======================
 class RegisterIn(BaseModel):
     role: str
     login: str
@@ -50,6 +52,7 @@ class RegisterIn(BaseModel):
     last_name: str
     school: str | None = None
     class_name: str | None = None
+    class_names: list[str] = []
     invite_code: str | None = None
 
 
@@ -72,7 +75,7 @@ def register(d: RegisterIn):
 
         class_id = None
         if d.role == "student":
-            row = conn.execute(text("SELECT id FROM classes WHERE invite_code = :c"),
+            row = conn.execute(text("SELECT id FROM classes WHERE invite_code = :c AND deleted_at IS NULL"),
                                {"c": (d.invite_code or "").strip().upper()}).first()
             if row is None:
                 raise HTTPException(status_code=400, detail="Неверный код класса")
@@ -86,11 +89,11 @@ def register(d: RegisterIn):
         uid = res.lastrowid
 
         if d.role == "teacher":
-            conn.execute(text(
-                "INSERT INTO classes (name, school, teacher_id, invite_code) "
-                "VALUES (:n, :s, :t, :c)"),
-                {"n": (d.class_name or "").strip() or "Мой класс",
-                 "s": (d.school or "").strip() or None, "t": uid, "c": new_code(conn)})
+            names = [n.strip() for n in d.class_names if n.strip()]
+            if not names and (d.class_name or "").strip():
+                names = [d.class_name.strip()]
+            for name in dict.fromkeys(names):
+                create_class(conn, name, d.school, uid)
 
     return {"token": make_token(uid, d.role), "role": d.role,
             "name": f"{d.first_name.strip()} {d.last_name.strip()}"}
@@ -109,10 +112,10 @@ def me(user=Depends(current_user)):
         if u["role"] == "teacher":
             out["classes"] = [dict(r) for r in conn.execute(text(
                 "SELECT id, name, school, invite_code FROM classes "
-                "WHERE teacher_id = :i ORDER BY id"), {"i": u["id"]}).mappings().all()]
+                "WHERE teacher_id = :i AND deleted_at IS NULL ORDER BY name"), {"i": u["id"]}).mappings().all()]
         else:
             c = conn.execute(text(
-                "SELECT name, school FROM classes WHERE id = :c"),
+                "SELECT name, school FROM classes WHERE id = :c AND deleted_at IS NULL"),
                 {"c": u["class_id"]}).mappings().first()
             out["class_name"] = c["name"] if c else None
             out["school"] = c["school"] if c else None
@@ -175,33 +178,27 @@ def add_class(d: ClassIn, user=Depends(teacher_only)):
     if not d.name.strip():
         raise HTTPException(status_code=400, detail="Введите название класса")
     with engine.begin() as conn:
-        code = new_code(conn)
-        res = conn.execute(text(
-            "INSERT INTO classes (name, school, teacher_id, invite_code) VALUES (:n, :s, :t, :c)"),
-            {"n": d.name.strip(), "s": d.school, "t": user["id"], "c": code})
-    return {"id": res.lastrowid, "invite_code": code}
+        class_id, code = create_class(conn, d.name.strip(), d.school, user["id"])
+    return {"id": class_id, "invite_code": code}
 
 
 # ======================= Результаты и оценки =======================
 RESULT_SQL = (
     "SELECT a.id AS attempt_id, a.student_id, u.first_name, u.last_name, "
-    "t.id AS test_id, t.title, a.score, a.finished_at, "
+    "t.id AS test_id, t.title, a.score, a.finished_at, g.grade, "
     "(SELECT COALESCE(SUM(q.points), 0) FROM questions q WHERE q.test_id = t.id) AS max_score "
     "FROM attempts a JOIN sessions s ON s.id = a.session_id "
     "JOIN tests t ON t.id = s.test_id JOIN users u ON u.id = a.student_id "
-    "WHERE a.finished_at IS NOT NULL AND "
+    "JOIN classes c ON c.id = s.class_id "
+    "LEFT JOIN grades g ON g.session_id = s.id AND g.student_id = a.student_id "
+    "WHERE a.finished_at IS NOT NULL AND s.deleted_at IS NULL AND t.deleted_at IS NULL "
+    "AND u.deleted_at IS NULL AND c.deleted_at IS NULL AND "
 )
 
 
-def with_grade(rows):
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["score"] = int(d["score"] or 0)
-        d["max_score"] = int(d["max_score"] or 0)
-        d["grade"] = grade(d["score"], d["max_score"])
-        out.append(d)
-    return out
+def clean(rows):
+    return [{**dict(r), "score": int(r["score"] or 0), "max_score": int(r["max_score"] or 0)}
+            for r in rows]
 
 
 @router.get("/api/teacher/results")
@@ -209,7 +206,7 @@ def teacher_results(user=Depends(teacher_only)):
     with engine.connect() as conn:
         rows = conn.execute(text(RESULT_SQL + "t.teacher_id = :i ORDER BY a.finished_at DESC"),
                             {"i": user["id"]}).mappings().all()
-    return with_grade(rows)
+    return clean(rows)
 
 
 @router.get("/api/student/results")
@@ -217,7 +214,7 @@ def student_results(user=Depends(student_only)):
     with engine.connect() as conn:
         rows = conn.execute(text(RESULT_SQL + "a.student_id = :i ORDER BY a.finished_at DESC"),
                             {"i": user["id"]}).mappings().all()
-    return with_grade(rows)
+    return clean(rows)
 
 
 # ======================= Материалы для подготовки =======================
@@ -231,9 +228,9 @@ class MaterialIn(BaseModel):
 
 def access_where(user) -> str:
     if user["role"] == "teacher":
-        return "m.teacher_id = :uid"
-    return ("m.teacher_id IN (SELECT c.teacher_id FROM classes c "
-            "JOIN users u ON u.class_id = c.id WHERE u.id = :uid)")
+        return "m.teacher_id = :uid AND m.deleted_at IS NULL"
+    return ("m.deleted_at IS NULL AND m.teacher_id IN (SELECT c.teacher_id FROM classes c "
+            "JOIN users u ON u.class_id = c.id WHERE u.id = :uid AND c.deleted_at IS NULL)")
 
 
 @router.get("/api/materials")
@@ -241,7 +238,7 @@ def list_materials(user=Depends(current_user)):
     with engine.connect() as conn:
         rows = conn.execute(text(
             "SELECT m.id, m.title, m.kind, m.filename, m.created_at, t.title AS test_title "
-            "FROM materials m LEFT JOIN tests t ON t.id = m.test_id "
+            "FROM materials m LEFT JOIN tests t ON t.id = m.test_id AND t.deleted_at IS NULL "
             "WHERE " + access_where(user) + " ORDER BY m.created_at DESC"),
             {"uid": user["id"]}).mappings().all()
     return [dict(r) for r in rows]
@@ -273,7 +270,7 @@ def add_material(d: MaterialIn, user=Depends(teacher_only)):
         raise HTTPException(status_code=400, detail="Неверный файл")
     with engine.begin() as conn:
         if d.test_id is not None and conn.execute(text(
-                "SELECT id FROM tests WHERE id = :t AND teacher_id = :u"),
+                "SELECT id FROM tests WHERE id = :t AND teacher_id = :u AND deleted_at IS NULL"),
                 {"t": d.test_id, "u": user["id"]}).first() is None:
             raise HTTPException(status_code=404, detail="Тест не найден")
         res = conn.execute(text(
@@ -282,13 +279,3 @@ def add_material(d: MaterialIn, user=Depends(teacher_only)):
             {"u": user["id"], "t": d.test_id, "ti": d.title.strip(),
              "k": d.kind, "c": d.content, "f": d.filename})
     return {"id": res.lastrowid}
-
-
-@router.delete("/api/materials/{material_id}")
-def delete_material(material_id: int, user=Depends(teacher_only)):
-    with engine.begin() as conn:
-        res = conn.execute(text("DELETE FROM materials WHERE id = :id AND teacher_id = :u"),
-                           {"id": material_id, "u": user["id"]})
-    if res.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Материал не найден")
-    return {"deleted": True}

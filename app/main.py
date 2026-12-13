@@ -11,10 +11,25 @@ from sqlalchemy import create_engine, text
 
 load_dotenv()
 
-engine = create_engine(os.getenv("DATABASE_URL"), pool_pre_ping=True)
+# Время в базе и в программе должно совпадать, иначе «сдать до» сдвинется
+_offset = datetime.now().astimezone().strftime("%z")
+connect_args = {"init_command": f"SET time_zone = '{_offset[:3]}:{_offset[3:]}'"}
+if os.getenv("DB_SSL"):   # облачные базы (TiDB) принимают только защищённое соединение
+    connect_args.update(ssl_ca=os.getenv("DB_SSL_CA", "/etc/ssl/certs/ca-certificates.crt"),
+                        ssl_verify_cert=True, ssl_verify_identity=True)
+engine = create_engine(os.getenv("DATABASE_URL"), pool_pre_ping=True, pool_recycle=240,
+                       connect_args=connect_args)
 JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret")
+if os.getenv("RENDER") and JWT_SECRET in ("dev-secret", "change-me", ""):
+    raise RuntimeError("На сервере нужно задать длинный секретный JWT_SECRET")
 
 app = FastAPI(title="TestHub")
+
+
+@app.on_event("startup")
+def prepare_database():
+    from app.migrate import migrate
+    migrate(engine)
 bearer = HTTPBearer()
 
 
@@ -61,7 +76,7 @@ def login(data: LoginData):
     with engine.connect() as conn:
         user = conn.execute(
             text("SELECT id, role, password_hash, first_name, last_name "
-                 "FROM users WHERE email = :login AND role = :role"),
+                 "FROM users WHERE email = :login AND role = :role AND deleted_at IS NULL"),
             {"login": data.login, "role": data.role},
         ).first()
 
@@ -83,7 +98,13 @@ def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer)):
         payload = jwt.decode(creds.credentials, JWT_SECRET, algorithms=["HS256"])
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Недействительный токен")
-    return {"id": int(payload["sub"]), "role": payload["role"]}
+    uid = int(payload["sub"])
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT role FROM users WHERE id = :i AND deleted_at IS NULL"),
+                           {"i": uid}).first()
+    if row is None:
+        raise HTTPException(status_code=401, detail="Аккаунт удалён")
+    return {"id": uid, "role": row.role}
 
 
 def teacher_only(user=Depends(current_user)):
@@ -100,7 +121,7 @@ def list_tests(status: str | None = None, search: str | None = None,
         SELECT t.id, t.title, t.subject, t.grade, t.status,
                (SELECT COUNT(*) FROM questions q WHERE q.test_id = t.id) AS questions_count
         FROM tests t
-        WHERE t.teacher_id = :tid
+        WHERE t.teacher_id = :tid AND t.deleted_at IS NULL
     """
     params = {"tid": user["id"]}
     if status:
@@ -144,6 +165,17 @@ def save_questions(conn, test_id: int, questions: list[QuestionIn]):
             )
 
 
+def load_questions(conn, test_id: int) -> list[dict]:
+    result = []
+    for q in conn.execute(text("SELECT id, text, points, explanation FROM questions "
+                               "WHERE test_id = :t ORDER BY position"), {"t": test_id}).mappings().all():
+        opts = conn.execute(text("SELECT text, is_correct FROM answer_options "
+                                 "WHERE question_id = :q ORDER BY id"), {"q": q["id"]}).mappings().all()
+        result.append({"text": q["text"], "points": q["points"], "explanation": q["explanation"],
+                       "options": [{"text": o["text"], "is_correct": bool(o["is_correct"])} for o in opts]})
+    return result
+
+
 @app.post("/api/tests", status_code=201)
 def create_test(data: TestIn, user=Depends(teacher_only)):
     validate_test(data)
@@ -166,7 +198,8 @@ def get_test(test_id: int, user=Depends(teacher_only)):
     with engine.connect() as conn:
         test = conn.execute(
             text("SELECT id, title, subject, grade, description, time_limit_min, "
-                 "max_attempts, status FROM tests WHERE id = :id AND teacher_id = :tid"),
+                 "max_attempts, status FROM tests WHERE id = :id AND teacher_id = :tid "
+                 "AND deleted_at IS NULL"),
             {"id": test_id, "tid": user["id"]},
         ).mappings().first()
         if test is None:
@@ -197,7 +230,7 @@ def update_test(test_id: int, data: TestIn, user=Depends(teacher_only)):
     validate_test(data)
     with engine.begin() as conn:
         found = conn.execute(
-            text("SELECT id FROM tests WHERE id = :id AND teacher_id = :tid"),
+            text("SELECT id FROM tests WHERE id = :id AND teacher_id = :tid AND deleted_at IS NULL"),
             {"id": test_id, "tid": user["id"]},
         ).first()
         if found is None:
@@ -210,11 +243,22 @@ def update_test(test_id: int, data: TestIn, user=Depends(teacher_only)):
              "grade": data.grade, "descr": data.description,
              "tl": data.time_limit_min, "ma": data.max_attempts, "st": data.status},
         )
-        conn.execute(text("DELETE FROM questions WHERE test_id = :id"), {"id": test_id})
-        save_questions(conn, test_id, data.questions)
+        # Вопросы переписываем только если они изменились: на старые ссылаются ответы учеников
+        if load_questions(conn, test_id) != [q.model_dump() for q in data.questions]:
+            taken = conn.execute(
+                text("SELECT COUNT(*) FROM attempts a JOIN sessions s ON s.id = a.session_id "
+                     "WHERE s.test_id = :id"), {"id": test_id}).scalar()
+            if taken:
+                raise HTTPException(status_code=409, detail="Этот тест уже проходили, вопросы менять нельзя. "
+                                    "Удалите его запуски (и очистите корзину) или создайте новый тест.")
+            conn.execute(text("DELETE FROM questions WHERE test_id = :id"), {"id": test_id})
+            save_questions(conn, test_id, data.questions)
     return {"id": test_id, "questions_count": len(data.questions)}
 
 
 # ---------- Запуск теста (код лежит в sessions.py) ----------
 from app.sessions import router as sessions_router
 app.include_router(sessions_router)
+
+from app.journal import router as journal_router
+app.include_router(journal_router)
