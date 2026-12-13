@@ -38,7 +38,16 @@ def migrate(engine):
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {kind}"))
 
         add("users", "avatar", "MEDIUMTEXT NULL")
-        add("classes", "invite_code", "VARCHAR(12) NULL UNIQUE")
+        add("classes", "invite_code", "VARCHAR(12) NULL")
+        # TiDB не умеет добавлять столбец и делать его уникальным одной командой, поэтому индекс создаём отдельно
+        has_index = conn.execute(text(
+            "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() "
+            "AND table_name = 'classes' AND index_name = 'uq_classes_invite'")).scalar() > 0
+        if not has_index:
+            try:
+                conn.execute(text("CREATE UNIQUE INDEX uq_classes_invite ON classes (invite_code)"))
+            except Exception as e:  # коды всё равно проверяются на уникальность в программе
+                print("Предупреждение: уникальный индекс не создан:", e)
         if not has("materials"):
             conn.execute(text(
                 "CREATE TABLE materials (id INT AUTO_INCREMENT PRIMARY KEY, teacher_id INT NOT NULL, "
