@@ -190,7 +190,7 @@ RESULT_SQL = (
     "FROM attempts a JOIN sessions s ON s.id = a.session_id "
     "JOIN tests t ON t.id = s.test_id JOIN users u ON u.id = a.student_id "
     "JOIN classes c ON c.id = s.class_id "
-    "LEFT JOIN grades g ON g.session_id = s.id AND g.student_id = a.student_id "
+    "LEFT JOIN session_grades g ON g.session_id = s.id AND g.student_id = a.student_id "
     "WHERE a.finished_at IS NOT NULL AND s.deleted_at IS NULL AND t.deleted_at IS NULL "
     "AND u.deleted_at IS NULL AND c.deleted_at IS NULL AND "
 )

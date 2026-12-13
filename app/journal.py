@@ -50,7 +50,7 @@ def student_row(conn, sessions, class_id: int, student_id: int) -> dict:
         "SELECT id, session_id, score, started_at, finished_at FROM attempts WHERE student_id = :s"),
         {"s": student_id}).mappings().all()}
     grades = {r.session_id: r.grade for r in conn.execute(text(
-        "SELECT session_id, grade FROM grades WHERE student_id = :s"), {"s": student_id})}
+        "SELECT session_id, grade FROM session_grades WHERE student_id = :s"), {"s": student_id})}
     cells, total, total_max, given = {}, 0, 0, []
     for s in sessions:
         a = attempts.get(s["id"])
@@ -126,9 +126,9 @@ def set_grade(d: GradeIn, user=Depends(teacher_only)):
         if found is None:
             raise HTTPException(status_code=404, detail="Ученик или тест не найден")
         if d.grade is None:
-            conn.execute(text("DELETE FROM grades WHERE session_id = :s AND student_id = :u"), p)
+            conn.execute(text("DELETE FROM session_grades WHERE session_id = :s AND student_id = :u"), p)
         else:
-            conn.execute(text("INSERT INTO grades (session_id, student_id, grade) VALUES (:s, :u, :g) "
+            conn.execute(text("INSERT INTO session_grades (session_id, student_id, grade) VALUES (:s, :u, :g) "
                               "ON DUPLICATE KEY UPDATE grade = :g"), p)
     return {"ok": True}
 

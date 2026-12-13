@@ -49,9 +49,9 @@ def migrate(engine):
                 "FOREIGN KEY (test_id) REFERENCES tests(id) ON DELETE SET NULL)"))
         for table in ("users", "classes", "tests", "sessions", "materials"):
             add(table, "deleted_at", "DATETIME NULL")
-        if not has("grades"):
+        if not has("session_grades"):
             conn.execute(text(
-                "CREATE TABLE grades (session_id INT NOT NULL, student_id INT NOT NULL, grade TINYINT NOT NULL, "
+                "CREATE TABLE session_grades (session_id INT NOT NULL, student_id INT NOT NULL, grade TINYINT NOT NULL, "
                 "PRIMARY KEY (session_id, student_id), "
                 "FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE, "
                 "FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE)"))
@@ -61,6 +61,13 @@ def migrate(engine):
                 "PRIMARY KEY (class_id, student_id), "
                 "FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE, "
                 "FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE)"))
+        # оценки из старой таблицы grades (по тесту) переносим в новую (по запуску теста)
+        if has("grades", "test_id"):
+            conn.execute(text(
+                "INSERT IGNORE INTO session_grades (session_id, student_id, grade) "
+                "SELECT s.id, g.student_id, g.grade FROM grades g "
+                "JOIN users u ON u.id = g.student_id "
+                "JOIN sessions s ON s.test_id = g.test_id AND s.class_id = u.class_id"))
         # классам без кода выдаём код
         for row in conn.execute(text("SELECT id FROM classes WHERE invite_code IS NULL")).all():
             conn.execute(text("UPDATE classes SET invite_code = :c WHERE id = :i"),
